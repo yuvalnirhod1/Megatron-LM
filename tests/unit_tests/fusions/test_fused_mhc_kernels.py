@@ -1596,6 +1596,7 @@ class TestFusedProjRmsComputeHKeepFp32:
 
         _info()
         monkeypatch.setattr(fused_mod, "is_cutile_available", lambda: False)
+        monkeypatch.setattr(fused_mod, "_get_triton_proj_rms_compute_h", lambda: None)
 
         M, n, K = 64, 4, 512
         N = n * n + 2 * n
@@ -1647,3 +1648,211 @@ class TestCutileHAggregateBackwardReduction:
         assert torch.equal(c_gx, t_gx)
         # A bf16 product before the fp32 accumulate showed up here as ~2.5x.
         assert rel(c_gh, ref_gh) <= rel(t_gh, ref_gh) * 1.1
+
+
+class TestTritonHAggregateBackward:
+    """Triton h_aggregate backward, used where cuTile is unavailable (e.g. Hopper)."""
+
+    @_require_triton
+    @pytest.mark.parametrize("tokens,n,C", [(2048, 4, 4096), (333, 4, 1000), (7, 2, 256)])
+    def test_vs_fp64_reference(self, tokens, n, C):
+        """grad_x matches the torch fallback bitwise; grad_h is at least as accurate."""
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _torch_h_aggregate_bwd,
+            _triton_h_aggregate_bwd,
+        )
+
+        _info()
+        x = torch.randn(1, tokens, n, C, device=DEVICE).to(DTYPE)
+        h_pre = (torch.rand(1, tokens, n, device=DEVICE) + 0.5).to(DTYPE)
+        go = torch.randn(1, tokens, C, device=DEVICE).to(DTYPE)
+        ref_gh = (go.double().unsqueeze(2) * x.double()).sum(-1)
+
+        def rel(a: Tensor, r: Tensor) -> float:
+            a, r = a.double().flatten(), r.double().flatten()
+            return ((a - r).norm() / r.norm()).item()
+
+        t_gx, t_gh = _torch_h_aggregate_bwd(go, x, h_pre)
+        g_gx, g_gh = _triton_h_aggregate_bwd(go, x, h_pre)
+        assert torch.equal(g_gx, t_gx)
+        assert g_gh.dtype == t_gh.dtype
+        assert rel(g_gh, ref_gh) <= rel(t_gh, ref_gh) * 1.1
+
+
+class TestTritonProjRmsComputeH:
+    """Split-bf16 Triton projection + RMS norm, used where cuTile is unavailable."""
+
+    @staticmethod
+    def _inputs(M, n, hidden, seed=0):
+        g = torch.Generator(device=DEVICE).manual_seed(seed)
+        K, N = n * hidden, n * n + 2 * n
+        x = torch.randn(M, K, device=DEVICE, generator=g).to(torch.bfloat16)
+        w = torch.randn(N, K, device=DEVICE, generator=g) / math.sqrt(K)
+        alphas = [torch.full((1,), v, device=DEVICE) for v in (0.8, 0.6, 0.7)]
+        bias = torch.randn(N, device=DEVICE, generator=g) * 0.5
+        grads = [torch.randn(M, k, device=DEVICE, generator=g) for k in (n, n, n * n, 1)]
+        return x, w, alphas, bias, grads
+
+    @staticmethod
+    def _run(fn, x, w, alphas, bias, grads, n, dtype=None):
+        cast = (lambda t: t.to(dtype)) if dtype is not None else (lambda t: t)
+        leaves = [cast(t).detach().clone().requires_grad_(True) for t in (x, w, *alphas, bias)]
+        outs = fn(*leaves, n, 1e-6, 1e-6)
+        torch.autograd.backward(outs, [cast(gr) for gr in grads])
+        return [o.detach() for o in outs], [t.grad for t in leaves]
+
+    @_require_triton
+    @pytest.mark.parametrize("M,n,hidden", [(4096, 4, 4096), (300, 4, 1000), (17, 2, 256)])
+    def test_at_least_as_accurate_as_torch_fallback(self, M, n, hidden):
+        """Every output and gradient is within 2^-14 of fp64, or as close as the fp32 torch path.
+
+        The split-bf16 products keep ~16 mantissa bits: ~60x finer than the bf16 the mixing
+        weights are cast to right after, and finer than the TF32 MMAs of the cuTile kernels.
+        """
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _torch_proj_rms_compute_h,
+            _triton_proj_rms_compute_h,
+        )
+
+        _info()
+        args = self._inputs(M, n, hidden)
+        ref = self._run(_torch_proj_rms_compute_h, *args, n, dtype=torch.float64)
+        fp32 = self._run(_torch_proj_rms_compute_h, *args, n)
+        tri = self._run(_triton_proj_rms_compute_h, *args, n)
+
+        def rel(a: Tensor, r: Tensor) -> float:
+            a, r = a.double().flatten(), r.double().flatten()
+            return ((a - r).norm() / r.norm().clamp_min(1e-30)).item()
+
+        names = ["h_pre", "h_post", "h_res", "r", "gx", "gw", "g_ap", "g_apo", "g_ar", "g_bias"]
+        for name, t, f, r in zip(names, tri[0] + tri[1], fp32[0] + fp32[1], ref[0] + ref[1]):
+            assert rel(t, r) <= max(
+                2.0 * rel(f, r), 2.0**-14
+            ), f"{name}: {rel(t, r)} vs fp32 {rel(f, r)}"
+        assert tri[1][0].dtype == torch.bfloat16 and tri[1][1].dtype == torch.float32
+
+    @_require_triton
+    def test_no_fp32_activation_copy_and_deterministic(self):
+        """x is consumed in bf16, and a replay reproduces fwd + bwd bitwise (full recompute relies on it)."""
+        from megatron.core.fusions.fused_mhc_kernels import _triton_proj_rms_compute_h
+
+        _info()
+        M, n, hidden = 4096, 4, 4096
+        x, w, alphas, bias, grads = self._inputs(M, n, hidden)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        with torch.no_grad():
+            _triton_proj_rms_compute_h(x, w, *alphas, bias, n, 1e-6)
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated() - before
+        assert peak < M * n * hidden * 4 // 2, f"peak {peak} suggests an fp32 copy of x"
+
+        a = self._run(_triton_proj_rms_compute_h, x, w, alphas, bias, grads, n)
+        b = self._run(_triton_proj_rms_compute_h, x, w, alphas, bias, grads, n)
+        for ta, tb in zip(a[0] + a[1], b[0] + b[1]):
+            assert torch.equal(ta, tb)
+
+
+class TestTritonBackwardNonPowerOfTwoStreams:
+    """The single-pass Triton backward kernels tile streams with tl.arange; other n fall back to torch."""
+
+    @_require_triton
+    def test_h_aggregate_and_h_post_bda_bwd_n3(self):
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _torch_h_aggregate_bwd,
+            _torch_h_post_bda_bwd,
+            _triton_h_aggregate_bwd,
+            _triton_h_post_bda_bwd,
+        )
+
+        _info()
+        s, b, n, C = 2, 3, 3, 256
+        x = _rand(s, b, n, C)
+        h = _rand(s, b, n)
+        go = _rand(s, b, C)
+        for t, r in zip(_triton_h_aggregate_bwd(go, x, h), _torch_h_aggregate_bwd(go, x, h)):
+            torch.testing.assert_close(t, r)
+
+        h_res, h_post, y = _rand(s, b, n, n), _rand(s, b, n), _rand(s, b, C)
+        go4 = _rand(s, b, n, C)
+        got = _triton_h_post_bda_bwd(go4, h_res, x, h_post, y, None)
+        ref = _torch_h_post_bda_bwd(go4, h_res, x, h_post, y, None)
+        for t, r in zip(got[:4], ref[:4]):
+            torch.testing.assert_close(t, r)
+
+
+class TestFusedHCPre:
+    """fused_hc_pre (one autograd node for mappings + aggregate) vs the op-by-op fused path."""
+
+    @staticmethod
+    def _module(hidden, n, seed=0):
+        from megatron.core.transformer.hyper_connection import HyperConnectionModule
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        torch.manual_seed(seed)
+        cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=hidden,
+            num_attention_heads=4,
+            enable_hyper_connections=True,
+            num_residual_streams=n,
+            mhc_sinkhorn_iterations=20,
+            use_fused_mhc=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+        hc = HyperConnectionModule(cfg, layer_number=1).to(DEVICE)
+        with torch.no_grad():
+            hc.bias.normal_(0, 0.5)
+        return hc
+
+    @staticmethod
+    def _run(hc, x, y, g):
+        x = x.detach().clone().requires_grad_(True)
+        for p in hc.parameters():
+            p.grad = None
+        agg, h_res, h_post, residual = hc(x)
+        out = hc.fused_h_res_h_post_bda(h_res, residual, h_post, (y + agg, None), 0.0, True, False)
+        out.backward(g)
+        return [out.detach(), x.grad] + [p.grad.clone() for p in hc.parameters()]
+
+    @_require_triton
+    @pytest.mark.parametrize("tokens,hidden,n", [(512, 1024, 4), (37, 256, 2)])
+    def test_matches_op_by_op_path(self, tokens, hidden, n):
+        from megatron.core.fusions.fused_mhc_kernels import fused_hc_pre_supported
+
+        _info()
+        hc = self._module(hidden, n)
+        x = (torch.randn(tokens, 1, n * hidden, device=DEVICE) * 0.5).to(DTYPE)
+        y = (torch.randn(tokens, 1, hidden, device=DEVICE) * 0.5).to(DTYPE)
+        g = torch.randn(tokens, 1, n * hidden, device=DEVICE).to(DTYPE)
+        if not fused_hc_pre_supported(x, hc.mapping_proj.weight, n):
+            pytest.skip("fused_hc_pre does not run on this device (cuTile available)")
+
+        fused = self._run(hc, x, y, g)
+        op, sup = hc._hc_pre_op, hc._hc_pre_supported
+        hc._hc_pre_op = None
+        try:
+            ref = self._run(hc, x, y, g)
+        finally:
+            hc._hc_pre_op, hc._hc_pre_supported = op, sup
+
+        # Forward is the same kernels in the same order: bitwise.
+        assert torch.equal(fused[0], ref[0])
+
+        def rel(a, b):
+            return ((a.double() - b.double()).norm() / b.double().norm()).item()
+
+        # grad_x is rounded to bf16 once (fp32 sum of all four terms) instead of three times,
+        # so it differs from the op-by-op path by less than bf16 resolution in norm, and is at
+        # least as close to the same computation with an fp32 input gradient.
+        assert rel(fused[1], ref[1]) < 2**-8
+        x32 = x.float()
+        hc32 = self._module(hidden, n)
+        hc32.load_state_dict(hc.state_dict())
+        hc32._hc_pre_op = None
+        exact = self._run(hc32.float(), x32, y.float(), g.float())[1]
+        assert rel(fused[1], exact) <= rel(ref[1], exact) * 1.05
+        for a, b in zip(fused[2:], ref[2:]):
+            assert rel(a, b) < 2**-8

@@ -283,6 +283,8 @@ class HyperConnectionModule(MegatronModule):
                 fused_h_aggregate,
                 fused_h_aggregate_into,
                 fused_h_post_bda,
+                fused_hc_pre,
+                fused_hc_pre_supported,
                 fused_proj_rms_compute_h,
                 fused_sinkhorn,
                 log_fused_mhc_backend_once,
@@ -294,12 +296,16 @@ class HyperConnectionModule(MegatronModule):
             self._h_aggregate_into_op = fused_h_aggregate_into
             self._h_post_bda_op = fused_h_post_bda
             self._proj_rms_compute_h_op = fused_proj_rms_compute_h
+            self._hc_pre_op = fused_hc_pre
+            self._hc_pre_supported = fused_hc_pre_supported
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
             self._h_aggregate_into_op = native_h_aggregate_into
             self._h_post_bda_op = native_h_post_bda
             self._proj_rms_compute_h_op = None
+            self._hc_pre_op = None
+            self._hc_pre_supported = None
 
         self._init_weights()
 
@@ -600,6 +606,33 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
+        if self._hc_pre_op is not None and self._hc_pre_supported(
+            hidden_states, self.mapping_proj.weight, self.n
+        ):
+            # One autograd node for mappings + aggregate whose backward writes the input
+            # gradient once (see fused_mhc_kernels.TritonHCPre).
+            s, b, nC = hidden_states.shape
+            with torch.cuda.nvtx.range("HyperConnection::fused_hc_pre"):
+                aggregated, h_res, h_post, residual = self._hc_pre_op(
+                    hidden_states.reshape(s * b, nC),
+                    self.mapping_proj.weight,
+                    self.alpha_pre,
+                    self.alpha_post,
+                    self.alpha_res,
+                    self.bias,
+                    self.n,
+                    self.norm_eps,
+                    self.compute_h_eps,
+                    self.sinkhorn_iterations,
+                    self.sinkhorn_eps,
+                )
+            return (
+                aggregated.view(s, b, self.hidden_size),
+                h_res.view(s, b, self.n, self.n),
+                h_post.view(s, b, self.n),
+                residual.view(s, b, nC),
+            )
+
         # Split into 3 views to avoid extra grad accumulations in backward
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
             hidden_states, self._fused_add_3_op

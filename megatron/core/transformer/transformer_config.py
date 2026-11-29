@@ -1370,9 +1370,12 @@ class TransformerConfig(ModelParallelConfig):
     When True, attempts to replace the reference mHC modules (SinkhornKnopp,
     H_aggregate, H_post_bda, ProjRms) with fused/autograd implementations for
     better performance on supported GPUs.  Backend selection is internal and
-    op-specific: Triton for Sinkhorn and H_post_bda backward when available,
-    cuTile for the remaining fused kernels when available, then native torch
-    fallback. If every mHC operation uses the native torch fallback,
+    op-specific: Triton for Sinkhorn, H_aggregate forward and H_post_bda when
+    available; cuTile for H_aggregate backward and proj_rms_compute_h when
+    available (Blackwell), otherwise Triton (bf16 activations, e.g. Hopper),
+    then native torch fallback. Where cuTile is unavailable, the mappings and
+    aggregate run as one autograd node whose backward writes the input gradient
+    once. If every mHC operation uses the native torch fallback,
     use_fused_mhc remains enabled and a rank-0 warning is emitted. The all-native
     fallback is functionally equivalent, but may not provide fused backend
     performance benefits.

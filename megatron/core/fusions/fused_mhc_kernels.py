@@ -586,180 +586,83 @@ if _TRITON_AVAILABLE:
         )
         return out.view(s, b, n, C)
 
-    @triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
-            for bc in (64, 128, 256, 512)
-            for bs in (1, 2, 4, 8)
-            for nw in (2, 4, 8)
-        ],
-        key=["C", "N"],
-    )
     @triton.jit
-    def _triton_hpb_bwd_g_x_orig_kernel(
+    def _triton_hpb_bwd_kernel(
         go_ptr,
         hr_ptr,
-        hp_ptr,
-        g_orig_ptr,
-        g_x_ptr,
-        sb,
-        C: tl.constexpr,
-        N: tl.constexpr,
-        stride_go_s,
-        stride_go_n,
-        stride_go_c,
-        stride_hr_s,
-        stride_hr_i,
-        stride_hr_j,
-        stride_orig_s,
-        stride_orig_n,
-        stride_orig_c,
-        BLOCK_C: tl.constexpr,
-        BLOCK_S: tl.constexpr,
-    ):
-        """g_x = hp @ go, g_orig = hr @ go."""
-        pid_s = tl.program_id(0)
-        pid_c = tl.program_id(1)
-        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
-        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-        mask_s = offs_s < sb
-        mask_c = offs_c < C
-        mask_2d = mask_s[:, None] & mask_c[None, :]
-
-        g_x_acc = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
-        for j in tl.static_range(N):
-            go_j = tl.load(
-                go_ptr + offs_s[:, None] * stride_go_s + j * stride_go_n + offs_c[None, :],
-                mask=mask_2d,
-                other=0.0,
-            ).to(tl.float32)
-            hp_j = tl.load(hp_ptr + offs_s * N + j, mask=mask_s, other=0.0).to(tl.float32)
-            g_x_acc += hp_j[:, None] * go_j
-        tl.store(
-            g_x_ptr + offs_s[:, None] * C + offs_c[None, :],
-            g_x_acc.to(g_x_ptr.dtype.element_ty),
-            mask=mask_2d,
-        )
-
-        for i in tl.static_range(N):
-            g_orig_i = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
-            for j in tl.static_range(N):
-                go_j = tl.load(
-                    go_ptr + offs_s[:, None] * stride_go_s + j * stride_go_n + offs_c[None, :],
-                    mask=mask_2d,
-                    other=0.0,
-                ).to(tl.float32)
-                hr_ij = tl.load(
-                    hr_ptr + offs_s * stride_hr_s + i * stride_hr_i + j * stride_hr_j,
-                    mask=mask_s,
-                    other=0.0,
-                ).to(tl.float32)
-                g_orig_i += hr_ij[:, None] * go_j
-            tl.store(
-                g_orig_ptr + offs_s[:, None] * stride_orig_s + i * stride_orig_n + offs_c[None, :],
-                g_orig_i.to(g_orig_ptr.dtype.element_ty),
-                mask=mask_2d,
-            )
-
-    @triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
-            for bc in (64, 128, 256, 512)
-            for bs in (1, 2, 4, 8)
-            for nw in (2, 4, 8)
-        ],
-        key=["C", "N"],
-    )
-    @triton.jit
-    def _triton_hpb_bwd_g_hp_hr_kernel(
-        go_ptr,
         orig_ptr,
+        hp_ptr,
         x_ptr,
         bias_ptr,
+        g_orig_ptr,
+        g_x_ptr,
         g_hr_ptr,
         g_hp_ptr,
         sb,
-        C: tl.constexpr,
+        C,
         N: tl.constexpr,
-        stride_go_s,
-        stride_go_n,
-        stride_go_c,
-        stride_orig_s,
-        stride_orig_n,
-        stride_orig_c,
-        stride_hr_s,
-        stride_hr_i,
-        stride_hr_j,
         HAS_BIAS: tl.constexpr,
-        BLOCK_C: tl.constexpr,
         BLOCK_S: tl.constexpr,
+        BLOCK_C: tl.constexpr,
     ):
-        """g_hp = sum_c go*(x+bias), g_hr = orig @ go.T."""
-        pid_s = tl.program_id(0)
-        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
-        mask_s = offs_s < sb
+        """Backward of out[i] = sum_j hr[j, i] * orig[j] + hp[i] * (x + bias), BLOCK_S token rows per program.
 
-        g_hp_acc = tl.zeros((BLOCK_S, N), dtype=tl.float32)
-        g_hr_acc = tl.zeros((BLOCK_S, N * N), dtype=tl.float32)
+        g_orig[i] = sum_j hr[i, j] * go[j]      g_x = sum_j hp[j] * go[j]
+        g_hr[i, j] = sum_c orig[i, c] go[j, c]  g_hp[i] = sum_c go[i, c] (x + bias)[c]
 
-        for c_start in range(0, C, BLOCK_C):
-            offs_c = c_start + tl.arange(0, BLOCK_C)
-            mask_c = offs_c < C
-            mask_2d = mask_s[:, None] & mask_c[None, :]
-
-            x_tile = tl.load(
-                x_ptr + offs_s[:, None] * C + offs_c[None, :], mask=mask_2d, other=0.0
-            ).to(tl.float32)
+        go, orig and x stream from DRAM once (repeated tile loads hit L1). The hidden-dimension
+        reductions run in a fixed order (constexpr tiles, no autotuning, no atomics), so the
+        result is bitwise reproducible across processes, as --deterministic-mode requires.
+        """
+        rows = tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
+        rmask = rows < sb
+        rows64 = rows.to(tl.int64)
+        ns = tl.arange(0, N)
+        nn = tl.arange(0, N * N)
+        g_hr = tl.zeros((BLOCK_S, N * N), dtype=tl.float32)
+        g_hp = tl.zeros((BLOCK_S, N), dtype=tl.float32)
+        for c0 in range(0, C, BLOCK_C):
+            cs = c0 + tl.arange(0, BLOCK_C)
+            mask = rmask[:, None] & (cs < C)[None, :]
+            row_c = rows64[:, None] * C + cs[None, :]
+            row_nc = rows64[:, None] * N * C + cs[None, :]
+            x = tl.load(x_ptr + row_c, mask=mask, other=0.0).to(tl.float32)
             if HAS_BIAS:
-                bias_tile = tl.load(bias_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
-                x_tile += bias_tile[None, :]
-
-            for i in tl.static_range(N):
-                go_i = tl.load(
-                    go_ptr + offs_s[:, None] * stride_go_s + i * stride_go_n + offs_c[None, :],
-                    mask=mask_2d,
-                    other=0.0,
-                ).to(tl.float32)
-                dot_hp = tl.sum(go_i * x_tile, axis=1)
-                g_hp_acc += tl.where(
-                    tl.arange(0, N)[None, :] == i,
-                    dot_hp[:, None],
-                    tl.zeros((BLOCK_S, N), dtype=tl.float32),
-                )
-                for j in tl.static_range(N):
-                    orig_j = tl.load(
-                        orig_ptr
-                        + offs_s[:, None] * stride_orig_s
-                        + j * stride_orig_n
-                        + offs_c[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                    ).to(tl.float32)
-                    dot_hr = tl.sum(go_i * orig_j, axis=1)
-                    g_hr_acc += tl.where(
-                        tl.arange(0, N * N)[None, :] == j * N + i,
-                        dot_hr[:, None],
-                        tl.zeros((BLOCK_S, N * N), dtype=tl.float32),
+                x += tl.load(bias_ptr + cs, mask=cs < C, other=0.0).to(tl.float32)[None, :]
+            g_x = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+            for j in tl.static_range(N):
+                go_j = tl.load(go_ptr + row_nc + j * C, mask=mask, other=0.0).to(tl.float32)
+                hp_j = tl.load(hp_ptr + rows64 * N + j, mask=rmask, other=0.0).to(tl.float32)
+                g_x += hp_j[:, None] * go_j
+                g_hp += tl.where(ns[None, :] == j, tl.sum(go_j * x, axis=1)[:, None], 0.0)
+                for i in tl.static_range(N):
+                    orig_i = tl.load(orig_ptr + row_nc + i * C, mask=mask, other=0.0).to(tl.float32)
+                    g_hr += tl.where(
+                        nn[None, :] == i * N + j, tl.sum(orig_i * go_j, axis=1)[:, None], 0.0
                     )
-
-        offs_n = tl.arange(0, N)
+            tl.store(g_x_ptr + row_c, g_x.to(g_x_ptr.dtype.element_ty), mask=mask)
+            for i in tl.static_range(N):
+                g_orig_i = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+                for j in tl.static_range(N):
+                    go_j = tl.load(go_ptr + row_nc + j * C, mask=mask, other=0.0).to(tl.float32)
+                    hr_ij = tl.load(hr_ptr + rows64 * N * N + i * N + j, mask=rmask, other=0.0)
+                    g_orig_i += hr_ij.to(tl.float32)[:, None] * go_j
+                tl.store(
+                    g_orig_ptr + row_nc + i * C, g_orig_i.to(g_orig_ptr.dtype.element_ty), mask=mask
+                )
         tl.store(
-            g_hp_ptr + offs_s[:, None] * N + offs_n[None, :],
-            g_hp_acc.to(g_hp_ptr.dtype.element_ty),
-            mask=mask_s[:, None],
+            g_hr_ptr + rows64[:, None] * N * N + nn[None, :],
+            g_hr.to(g_hr_ptr.dtype.element_ty),
+            mask=rmask[:, None],
+        )
+        tl.store(
+            g_hp_ptr + rows64[:, None] * N + ns[None, :],
+            g_hp.to(g_hp_ptr.dtype.element_ty),
+            mask=rmask[:, None],
         )
 
-        # N is expected to stay small for mHC, so this simple extraction is acceptable.
-        nn_offs = tl.arange(0, N * N)
-        for i in tl.static_range(N):
-            for j in tl.static_range(N):
-                col_mask = (nn_offs == (i * N + j)).to(tl.float32)
-                val = tl.sum(g_hr_acc * col_mask[None, :], axis=1)
-                tl.store(
-                    g_hr_ptr + offs_s * stride_hr_s + i * stride_hr_i + j * stride_hr_j,
-                    val.to(g_hr_ptr.dtype.element_ty),
-                    mask=mask_s,
-                )
+    # Fixed (not autotuned) so the reduction order, and hence the bits, never depend on timing.
+    _HPB_BWD_TILE = dict(BLOCK_S=2, BLOCK_C=128, num_warps=2)
 
     def _triton_h_post_bda_bwd(
         grad_output: Tensor,
@@ -770,6 +673,8 @@ if _TRITON_AVAILABLE:
         bias: Optional[Tensor],
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
         s, b, n, C = original_residual.shape
+        if n & (n - 1):  # the kernel tiles the streams with tl.arange, which needs a power of two
+            return _torch_h_post_bda_bwd(grad_output, h_res, original_residual, h_post, x, bias)
         sb = s * b
         dev = h_res.device
 
@@ -779,53 +684,23 @@ if _TRITON_AVAILABLE:
         g_x = torch.empty(sb, C, dtype=x.dtype, device=dev)
 
         go_flat = grad_output.contiguous().view(sb, n, C)
-        hr_flat = h_res.contiguous().view(sb, n, n)
-        orig_flat = original_residual.contiguous().view(sb, n, C)
-        hp_flat = h_post.contiguous().view(sb, n)
         x_flat = x.contiguous().view(sb, C)
-
-        grid_a = lambda META: (triton.cdiv(sb, META["BLOCK_S"]), triton.cdiv(C, META["BLOCK_C"]))
-        _triton_hpb_bwd_g_x_orig_kernel[grid_a](
+        _triton_hpb_bwd_kernel[(triton.cdiv(sb, _HPB_BWD_TILE["BLOCK_S"]),)](
             go_flat,
-            hr_flat,
-            hp_flat,
-            g_res,
-            g_x,
-            sb,
-            C,
-            n,
-            go_flat.stride(0),
-            go_flat.stride(1),
-            go_flat.stride(2),
-            hr_flat.stride(0),
-            hr_flat.stride(1),
-            hr_flat.stride(2),
-            g_res.stride(0),
-            g_res.stride(1),
-            g_res.stride(2),
-        )
-
-        grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
-        _triton_hpb_bwd_g_hp_hr_kernel[grid_b](
-            go_flat,
-            orig_flat,
+            h_res.contiguous().view(sb, n, n),
+            original_residual.contiguous().view(sb, n, C),
+            h_post.contiguous().view(sb, n),
             x_flat,
             bias if bias is not None else x_flat,
+            g_res,
+            g_x,
             g_hr,
             g_hp,
             sb,
             C,
-            n,
-            go_flat.stride(0),
-            go_flat.stride(1),
-            go_flat.stride(2),
-            orig_flat.stride(0),
-            orig_flat.stride(1),
-            orig_flat.stride(2),
-            g_hr.stride(0),
-            g_hr.stride(1),
-            g_hr.stride(2),
-            HAS_BIAS=(bias is not None),
+            N=n,
+            HAS_BIAS=bias is not None,
+            **_HPB_BWD_TILE,
         )
 
         g_bias = g_x.sum(dim=0).to(dtype=bias.dtype) if bias is not None else None
@@ -838,15 +713,485 @@ if _TRITON_AVAILABLE:
         )
 
 
+if _TRITON_AVAILABLE:
+    # ============================================================================
+    # H_aggregate backward
+    # ============================================================================
+
+    @triton.jit
+    def _triton_h_agg_bwd_kernel(
+        go_ptr,
+        x_ptr,
+        h_ptr,
+        g_x_ptr,
+        g_h_ptr,
+        C,
+        N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        WRITE_GX: tl.constexpr = True,
+    ):
+        """g_x[s, i, :] = go[s, :] * h[s, i];  g_h[s, i] = sum_c go[s, c] * x[s, i, c] (fp32).
+
+        One program per token row, so the grad_h reduction is a fixed-order in-register sum
+        (deterministic) and go / x are each read exactly once.
+        """
+        row = tl.program_id(0).to(tl.int64)
+        hs = tl.arange(0, N)
+        h = tl.load(h_ptr + row * N + hs).to(tl.float32)
+        acc = tl.zeros((N, BLOCK_C), dtype=tl.float32)
+        for c0 in range(0, C, BLOCK_C):
+            cs = c0 + tl.arange(0, BLOCK_C)
+            cmask = cs < C
+            go = tl.load(go_ptr + row * C + cs, mask=cmask, other=0.0).to(tl.float32)
+            offs = row * N * C + hs[:, None] * C + cs[None, :]
+            mask2 = cmask[None, :]
+            x = tl.load(x_ptr + offs, mask=mask2, other=0.0).to(tl.float32)
+            if WRITE_GX:
+                tl.store(
+                    g_x_ptr + offs,
+                    (go[None, :] * h[:, None]).to(g_x_ptr.dtype.element_ty),
+                    mask=mask2,
+                )
+            acc += go[None, :] * x
+        tl.store(g_h_ptr + row * N + hs, tl.sum(acc, axis=1))
+
+    def _triton_h_aggregate_bwd(
+        grad_output: Tensor, x: Tensor, h_pre: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        s, b, n, C = x.shape
+        if n & (n - 1):  # the kernel tiles the streams with tl.arange, which needs a power of two
+            return _torch_h_aggregate_bwd(grad_output, x, h_pre)
+        sb = s * b
+        go = grad_output.contiguous().view(sb, C)
+        x_flat = x.contiguous().view(sb, n, C)
+        h_flat = h_pre.contiguous().view(sb, n)
+        g_x = torch.empty_like(x_flat)
+        g_h = torch.empty(sb, n, dtype=torch.float32, device=x.device)
+        _triton_h_agg_bwd_kernel[(sb,)](
+            go, x_flat, h_flat, g_x, g_h, C, N=n, BLOCK_C=512, num_warps=4
+        )
+        return g_x.view(s, b, n, C), g_h.view(s, b, n).to(dtype=h_pre.dtype)
+
+    # ============================================================================
+    # Projection + RMS norm (split-bf16 tensor-core GEMM)
+    # ============================================================================
+    #
+    # proj = x @ W^T with x [M, K] bf16 and W [N, K] fp32 (N = n^2 + 2n, tiny), plus
+    # r = |x| / sqrt(K). The unfused path materializes an fp32 copy of x and runs
+    # fp32 GEMMs; the op is bandwidth-bound, so that copy dominates. Here x is read
+    # once, in bf16, and the fp32 operands (W in the forward, grad_proj in the
+    # backward) are split into bf16 hi + lo pairs whose sum keeps ~16 mantissa bits,
+    # so each product is two or three bf16 MMAs with fp32 accumulation. Since x is
+    # exact in bf16, the result is more precise than the TF32 MMAs the cuTile
+    # kernels use, and far below the bf16 resolution of the activations it feeds.
+    # Split-K (fwd) / split-M (bwd) partials are reduced with torch: deterministic,
+    # no atomics, so a full-recompute replay reproduces the forward bitwise.
+
+    @triton.jit
+    def _triton_split_bf16(v):
+        hi = v.to(tl.bfloat16)
+        return hi, (v - hi.to(tl.float32)).to(tl.bfloat16)
+
+    @triton.jit
+    def _triton_proj_rms_fwd_kernel(
+        x_ptr,
+        w_hi_ptr,
+        w_lo_ptr,
+        proj_part_ptr,
+        sq_part_ptr,
+        M,
+        K,
+        N,
+        k_per_split,
+        N_PAD: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        split = tl.program_id(1)
+        rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = rows < M
+        cols = tl.arange(0, N_PAD)
+        col_mask = cols < N
+        acc = tl.zeros([BLOCK_M, N_PAD], dtype=tl.float32)
+        sq = tl.zeros([BLOCK_M], dtype=tl.float32)
+        k_start = split * k_per_split
+        k_end = tl.minimum(k_start + k_per_split, K)
+        for k0 in range(k_start, k_end, BLOCK_K):
+            ks = k0 + tl.arange(0, BLOCK_K)
+            k_mask = ks < k_end
+            x = tl.load(
+                x_ptr + rows[:, None].to(tl.int64) * K + ks[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            w_off = cols[None, :] * K + ks[:, None]
+            w_mask = col_mask[None, :] & k_mask[:, None]
+            acc = tl.dot(x, tl.load(w_hi_ptr + w_off, mask=w_mask, other=0.0), acc)
+            acc = tl.dot(x, tl.load(w_lo_ptr + w_off, mask=w_mask, other=0.0), acc)
+            xf = x.to(tl.float32)
+            sq += tl.sum(xf * xf, axis=1)
+        out = split * M * N_PAD + rows[:, None] * N_PAD + cols[None, :]
+        tl.store(proj_part_ptr + out, acc, mask=row_mask[:, None])
+        tl.store(sq_part_ptr + split * M + rows, sq, mask=row_mask)
+
+    @triton.jit
+    def _triton_proj_rms_bwd_kernel(
+        x_ptr,
+        w_hi_ptr,
+        w_lo_ptr,
+        gproj_ptr,
+        coef_ptr,
+        gx_ptr,
+        gw_part_ptr,
+        agg_go_ptr,
+        h_pre_ptr,
+        g_res_ptr,
+        M,
+        K,
+        N,
+        m_per_split,
+        C,
+        N_PAD: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        N_STREAMS: tl.constexpr = 1,
+        HAS_EXTRA: tl.constexpr = False,
+    ):
+        """gx = gproj @ W + coef * x;  gw_part[split] = gproj[rows]^T @ x[rows].
+
+        With HAS_EXTRA (the fused mHC "pre" backward), gx also takes the other two gradients
+        of the n-stream input, so it is rounded to the activation dtype once:
+        + h_pre[:, k // C] * agg_go[:, k % C] (aggregate) + g_res[:, k] (residual branch).
+        """
+        pid_k = tl.program_id(0)
+        split = tl.program_id(1)
+        ks = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = ks < K
+        cols = tl.arange(0, N_PAD)
+        col_mask = cols < N
+        w_off = cols[:, None] * K + ks[None, :]
+        w_mask = col_mask[:, None] & k_mask[None, :]
+        w_hi = tl.load(w_hi_ptr + w_off, mask=w_mask, other=0.0)
+        w_lo = tl.load(w_lo_ptr + w_off, mask=w_mask, other=0.0)
+        acc_w = tl.zeros([N_PAD, BLOCK_K], dtype=tl.float32)
+        m_start = split * m_per_split
+        m_end = tl.minimum(m_start + m_per_split, M)
+        for m0 in range(m_start, m_end, BLOCK_M):
+            rows = m0 + tl.arange(0, BLOCK_M)
+            row_mask = rows < m_end
+            tile_mask = row_mask[:, None] & k_mask[None, :]
+            x_off = rows[:, None].to(tl.int64) * K + ks[None, :]
+            x = tl.load(x_ptr + x_off, mask=tile_mask, other=0.0)
+            gp = tl.load(
+                gproj_ptr + rows[:, None] * N + cols[None, :],
+                mask=row_mask[:, None] & col_mask[None, :],
+                other=0.0,
+            )
+            gp_hi, gp_lo = _triton_split_bf16(gp)
+            coef = tl.load(coef_ptr + rows, mask=row_mask, other=0.0)
+            gx = tl.dot(gp_hi, w_hi)
+            gx = tl.dot(gp_lo, w_hi, gx)
+            gx = tl.dot(gp_hi, w_lo, gx)
+            gx += coef[:, None] * x.to(tl.float32)
+            if HAS_EXTRA:
+                stream = ks // C
+                hp = tl.load(
+                    h_pre_ptr + rows[:, None] * N_STREAMS + stream[None, :],
+                    mask=tile_mask,
+                    other=0.0,
+                )
+                ago = tl.load(
+                    agg_go_ptr + rows[:, None].to(tl.int64) * C + (ks - stream * C)[None, :],
+                    mask=tile_mask,
+                    other=0.0,
+                )
+                gx += hp.to(tl.float32) * ago.to(tl.float32)
+                gx += tl.load(g_res_ptr + x_off, mask=tile_mask, other=0.0).to(tl.float32)
+            tl.store(gx_ptr + x_off, gx.to(gx_ptr.dtype.element_ty), mask=tile_mask)
+            acc_w = tl.dot(tl.trans(gp_hi), x, acc_w)
+            acc_w = tl.dot(tl.trans(gp_lo), x, acc_w)
+        tl.store(gw_part_ptr + split * N * K + w_off, acc_w, mask=w_mask)
+
+    # Bandwidth-bound tiles: the fwd splits K and the bwd splits M across programs so a
+    # ~2K-token micro-batch still fills the GPU.
+    _PROJ_RMS_FWD_TILE = dict(BLOCK_M=32, BLOCK_K=128, num_warps=2)
+    _PROJ_RMS_FWD_PROGRAMS_PER_SM = 16
+    _PROJ_RMS_BWD_TILE = dict(BLOCK_M=16, BLOCK_K=256, num_warps=4)
+    _PROJ_RMS_BWD_PROGRAMS_PER_SM = 8
+
+    def _num_sms(device) -> int:
+        return torch.cuda.get_device_properties(device).multi_processor_count
+
+    def _split_weight_bf16(weight: Tensor) -> Tuple[Tensor, Tensor]:
+        w = weight.detach().float()
+        w_hi = w.to(torch.bfloat16)
+        return w_hi.contiguous(), (w - w_hi.float()).to(torch.bfloat16).contiguous()
+
+    def _triton_proj_rms_fwd(x: Tensor, w_hi: Tensor, w_lo: Tensor) -> Tuple[Tensor, Tensor]:
+        """Returns (x @ W^T in fp32 [M, N], |x| [M, 1])."""
+        m, k = x.shape
+        n = w_hi.shape[0]
+        n_pad = max(16, triton.next_power_of_2(n))
+        block_m, block_k = _PROJ_RMS_FWD_TILE["BLOCK_M"], _PROJ_RMS_FWD_TILE["BLOCK_K"]
+        m_blocks = triton.cdiv(m, block_m)
+        k_blocks = triton.cdiv(k, block_k)
+        splits = max(
+            1, min(k_blocks, _PROJ_RMS_FWD_PROGRAMS_PER_SM * _num_sms(x.device) // m_blocks)
+        )
+        k_per_split = triton.cdiv(k_blocks, splits) * block_k
+        splits = triton.cdiv(k, k_per_split)
+        proj_part = torch.empty(splits, m, n_pad, dtype=torch.float32, device=x.device)
+        sq_part = torch.empty(splits, m, dtype=torch.float32, device=x.device)
+        _triton_proj_rms_fwd_kernel[(m_blocks, splits)](
+            x, w_hi, w_lo, proj_part, sq_part, m, k, n, k_per_split,
+            N_PAD=n_pad, **_PROJ_RMS_FWD_TILE,
+        )  # fmt: skip
+        return proj_part.sum(dim=0)[:, :n].contiguous(), sq_part.sum(dim=0).sqrt().unsqueeze(-1)
+
+    def _triton_proj_rms_bwd(
+        x: Tensor,
+        w_hi: Tensor,
+        w_lo: Tensor,
+        norm: Tensor,
+        grad_proj: Optional[Tensor],
+        grad_r: Optional[Tensor],
+        weight_dtype: torch.dtype,
+        extra: Optional[Tuple[Tensor, Tensor, Tensor]] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Gradients of (x @ W^T, |x| / sqrt(K)): gx = gproj @ W + grad_r x / (sqrt(K) |x|), gW.
+
+        ``extra = (agg_go [M, C], h_pre [M, n], g_res [M, K])`` adds the aggregate and residual
+        gradients of the n-stream input into gx in the same pass (K = n * C).
+        """
+        m, k = x.shape
+        n = w_hi.shape[0]
+        n_pad = max(16, triton.next_power_of_2(n))
+        if grad_proj is None:
+            grad_proj = torch.zeros(m, n, dtype=torch.float32, device=x.device)
+        grad_proj = grad_proj.float().contiguous()
+        if grad_r is None:
+            coef = torch.zeros(m, dtype=torch.float32, device=x.device)
+        else:
+            coef = torch.where(
+                norm > 0, grad_r.float() / (math.sqrt(k) * norm), torch.zeros_like(norm)
+            ).view(m)
+        block_m, block_k = _PROJ_RMS_BWD_TILE["BLOCK_M"], _PROJ_RMS_BWD_TILE["BLOCK_K"]
+        k_blocks = triton.cdiv(k, block_k)
+        m_blocks = triton.cdiv(m, block_m)
+        splits = max(
+            1, min(m_blocks, _PROJ_RMS_BWD_PROGRAMS_PER_SM * _num_sms(x.device) // k_blocks)
+        )
+        m_per_split = triton.cdiv(m_blocks, splits) * block_m
+        splits = triton.cdiv(m, m_per_split)
+        grad_x = torch.empty_like(x)
+        gw_part = torch.empty(splits, n, k, dtype=torch.float32, device=x.device)
+        if extra is None:
+            agg_go = h_pre = g_res = x
+            c, n_streams = k, 1
+        else:
+            agg_go, h_pre, g_res = (t.contiguous() for t in extra)
+            n_streams = h_pre.shape[-1]
+            c = k // n_streams
+        _triton_proj_rms_bwd_kernel[(k_blocks, splits)](
+            x, w_hi, w_lo, grad_proj, coef, grad_x, gw_part, agg_go, h_pre, g_res,
+            m, k, n, m_per_split, c,
+            N_PAD=n_pad, N_STREAMS=n_streams, HAS_EXTRA=extra is not None, **_PROJ_RMS_BWD_TILE,
+        )  # fmt: skip
+        return grad_x, gw_part.sum(dim=0).to(weight_dtype)
+
+    class TritonProjRms(torch.autograd.Function):
+        """(x @ W^T, |x| / sqrt(K)) for 2-D bf16 x and an fp32 (or bf16) W."""
+
+        @staticmethod
+        def forward(ctx, x: Tensor, weight: Tensor):
+            """Split-K projection and partial sum of squares, reduced in torch."""
+            x = x.contiguous()
+            w_hi, w_lo = _split_weight_bf16(weight)
+            proj, norm = _triton_proj_rms_fwd(x, w_hi, w_lo)
+            ctx.save_for_backward(x, w_hi, w_lo, norm)
+            ctx.weight_dtype = weight.dtype
+            return proj, norm / math.sqrt(x.shape[1])
+
+        @staticmethod
+        def backward(ctx, grad_proj, grad_r):
+            """gx = grad_proj @ W + grad_r * x / (sqrt(K) |x|); gW = grad_proj^T @ x."""
+            x, w_hi, w_lo, norm = ctx.saved_tensors
+            return _triton_proj_rms_bwd(x, w_hi, w_lo, norm, grad_proj, grad_r, ctx.weight_dtype)
+
+    @torch.compile(dynamic=True)
+    def _compute_h_from_proj(
+        proj: Tensor,
+        r: Tensor,
+        alpha_pre: Tensor,
+        alpha_post: Tensor,
+        alpha_res: Tensor,
+        bias: Tensor,
+        n: int,
+        eps: float,
+        compute_h_eps: float,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        # Same expression as _torch_proj_rms_compute_h, on the [M, n^2 + 2n] projection.
+        alpha = torch.cat(
+            [alpha_pre.expand(n), alpha_post.expand(n), alpha_res.expand(proj.shape[-1] - 2 * n)],
+            dim=-1,
+        )
+        h = proj * alpha.unsqueeze(0) / (r + eps) + bias.unsqueeze(0)
+        h_pre = h[..., :n].sigmoid() + compute_h_eps
+        h_post = h[..., n : 2 * n].sigmoid() * 2
+        h_res = h[..., 2 * n :]
+        return h_pre, h_post, h_res
+
+    def _triton_proj_rms_compute_h(
+        x: Tensor,
+        weight: Tensor,
+        alpha_pre: Tensor,
+        alpha_post: Tensor,
+        alpha_res: Tensor,
+        bias: Tensor,
+        n: int,
+        eps: float,
+        compute_h_eps: float = 1e-6,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        proj, r = TritonProjRms.apply(x, weight)
+        h_pre, h_post, h_res = _compute_h_from_proj(
+            proj, r, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+        )
+        # Same output dtype as the torch fallback: the wider of activations and
+        # parameters (fp32 with keep_in_fp32 mapping parameters).
+        dtype = torch.promote_types(x.dtype, weight.dtype)
+        return h_pre.to(dtype), h_post.to(dtype), h_res.to(dtype), r.to(dtype)
+
+    def _hc_mappings_from_proj(
+        proj, r, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, iters, sk_eps, dtype
+    ):
+        # Exactly HyperConnectionModule.compute_mappings on the fused path, after proj_rms.
+        h_pre, h_post, h_res = _compute_h_from_proj(
+            proj, r, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+        )
+        wide = torch.promote_types(dtype, alpha_pre.dtype)
+        h_res = fused_sinkhorn(h_res.to(wide).view(-1, n, n), iters, sk_eps)
+        return h_pre.to(wide).to(dtype), h_post.to(wide).to(dtype), h_res.to(dtype)
+
+    class TritonHCPre(torch.autograd.Function):
+        """The "pre" half of an mHC sublayer in one autograd node: mappings + aggregate.
+
+        Equivalent to BroadcastTensorFused + compute_mappings + aggregate on the fused path,
+        with the same kernels, but the input gradient is produced by one kernel that sums
+        the projection, RMS, aggregate and residual-branch terms in fp32 and rounds once,
+        instead of three activation-sized gradients that a fourth kernel then adds.
+        The small [M, n^2 + 2n] mapping chain is recomputed in backward (cheap, deterministic).
+        """
+
+        @staticmethod
+        def forward(
+            ctx,
+            x,
+            weight,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            bias,
+            n,
+            eps,
+            compute_h_eps,
+            iters,
+            sk_eps,
+        ):
+            """x: [M, n*C] -> aggregated [M, C], h_res [M, n, n], h_post [M, n], residual view of x."""
+            x = x.contiguous()
+            m, k = x.shape
+            w_hi, w_lo = _split_weight_bf16(weight)
+            proj, norm = _triton_proj_rms_fwd(x, w_hi, w_lo)
+            r = norm / math.sqrt(k)
+            params = (alpha_pre, alpha_post, alpha_res, bias)
+            consts = (n, eps, compute_h_eps, iters, sk_eps, x.dtype)
+            h_pre, h_post, h_res = _hc_mappings_from_proj(proj, r, *params, *consts)
+            aggregated = _triton_h_aggregate_fwd(x.view(m, 1, n, k // n), h_pre.view(m, 1, n))
+            ctx.save_for_backward(x, w_hi, w_lo, norm, proj, h_pre, *params)
+            ctx.consts = consts
+            ctx.weight_dtype = weight.dtype
+            return aggregated.view(m, k // n), h_res, h_post, x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad_agg, grad_h_res, grad_h_post, grad_residual):
+            """One pass over x for grad_h_pre, then one fused pass that writes grad_x."""
+            x, w_hi, w_lo, norm, proj, h_pre, *params = ctx.saved_tensors
+            n = ctx.consts[0]
+            m, k = x.shape
+            c = k // n
+            if grad_agg is None:
+                grad_agg = torch.zeros(m, c, dtype=x.dtype, device=x.device)
+            grad_agg = grad_agg.contiguous()
+            # grad_h_pre = sum_c grad_agg * x_i, as FusedHAggregate's backward computes it.
+            g_h_pre = torch.empty(m, n, dtype=torch.float32, device=x.device)
+            _triton_h_agg_bwd_kernel[(m,)](
+                grad_agg, x, h_pre, x, g_h_pre, c, N=n, BLOCK_C=512, WRITE_GX=False, num_warps=4
+            )
+            with torch.enable_grad():
+                leaves = [proj.detach().requires_grad_(True), None] + [
+                    p.detach().requires_grad_(need)
+                    for p, need in zip(params, ctx.needs_input_grad[2:6])
+                ]
+                leaves[1] = (norm / math.sqrt(k)).detach().requires_grad_(True)
+                outs = _hc_mappings_from_proj(*leaves, *ctx.consts)
+                pairs = [
+                    (o, g)
+                    for o, g in zip(outs, (g_h_pre.to(h_pre.dtype), grad_h_post, grad_h_res))
+                    if g is not None
+                ]
+                wanted = [t for t in leaves if t.requires_grad]
+                grads = torch.autograd.grad(
+                    [o for o, _ in pairs], wanted, [g for _, g in pairs], allow_unused=True
+                )
+            grads = iter(grads)
+            g_leaves = [next(grads) if t.requires_grad else None for t in leaves]
+            g_res = grad_residual if grad_residual is not None else torch.zeros_like(x)
+            grad_x, grad_w = _triton_proj_rms_bwd(
+                x, w_hi, w_lo, norm, g_leaves[0], g_leaves[1], ctx.weight_dtype,
+                extra=(grad_agg, h_pre, g_res),
+            )  # fmt: skip
+            return (grad_x, grad_w, *g_leaves[2:], None, None, None, None, None)
+
+    def triton_hc_pre(
+        x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, iters, sk_eps
+    ):
+        """Fused mHC pre-sublayer; see TritonHCPre."""
+        return TritonHCPre.apply(
+            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, iters, sk_eps
+        )
+
+
+def _triton_proj_rms_supported(x: Tensor, weight: Tensor) -> bool:
+    return (
+        _TRITON_AVAILABLE
+        and x.is_cuda
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and weight.dtype in (torch.float32, torch.bfloat16)
+    )
+
+
 _TRITON_IMPLS = (
     {
         "sinkhorn": triton_fused_sinkhorn,
         "h_aggregate_fwd": _triton_h_aggregate_fwd,
+        "h_aggregate_bwd": _triton_h_aggregate_bwd,
         "h_post_bda_fwd": _triton_h_post_bda_fwd,
         "h_post_bda_bwd": _triton_h_post_bda_bwd,
+        "proj_rms_compute_h": _triton_proj_rms_compute_h,
+        "hc_pre": triton_hc_pre,
     }
     if _TRITON_AVAILABLE
-    else {"sinkhorn": None, "h_aggregate_fwd": None, "h_post_bda_fwd": None, "h_post_bda_bwd": None}
+    else {
+        "sinkhorn": None,
+        "h_aggregate_fwd": None,
+        "h_aggregate_bwd": None,
+        "h_post_bda_fwd": None,
+        "h_post_bda_bwd": None,
+        "proj_rms_compute_h": None,
+        "hc_pre": None,
+    }
 )
 
 
@@ -2640,8 +2985,8 @@ if _CUTILE_AVAILABLE:
 #   sinkhorn fwd/bwd:       Triton -> cuTile -> torch
 #   h_post_bda fwd/bwd:     Triton -> cuTile -> torch
 #   h_aggregate fwd:        Triton -> cuTile -> torch
-#   h_aggregate bwd:        cuTile -> torch
-#   proj_rms/proj_rms_compute_h: cuTile -> torch
+#   h_aggregate bwd:        cuTile -> Triton -> torch
+#   proj_rms_compute_h:     cuTile -> Triton (bf16 activations) -> torch
 #
 # Runtime CUDA launch failures are intentionally not swallowed; after such an
 # error the CUDA context may not be safely reusable for fallback work.
@@ -2665,14 +3010,24 @@ def _select_triton_cutile_native(triton_impl) -> str:
     return "native"
 
 
+def _select_cutile_triton_native(triton_impl) -> str:
+    # Ops whose cuTile kernel predates the Triton one keep cuTile first, so
+    # Blackwell runs are unchanged; Triton covers devices cuTile does not.
+    if is_cutile_available():
+        return "cutile"
+    if triton_impl is not None:
+        return "triton"
+    return "native"
+
+
 def _mhc_backend_status() -> Tuple[str, bool]:
     """Return backend description and whether every backend is native."""
     sinkhorn = _select_triton_cutile_native(_get_triton_sinkhorn())
     h_aggregate_fwd = _select_triton_cutile_native(_get_triton_h_aggregate_fwd())
-    h_aggregate_bwd = "cutile" if is_cutile_available() else "native"
+    h_aggregate_bwd = _select_cutile_triton_native(_get_triton_h_aggregate_bwd())
     h_post_bda_fwd = _select_triton_cutile_native(_get_triton_h_post_bda_fwd())
     h_post_bda_bwd = _select_triton_cutile_native(_get_triton_h_post_bda_bwd())
-    proj_rms_compute_h = "cutile" if is_cutile_available() else "native"
+    proj_rms_compute_h = _select_cutile_triton_native(_get_triton_proj_rms_compute_h())
     selected = (
         sinkhorn,
         h_aggregate_fwd,
@@ -2735,6 +3090,18 @@ def _get_triton_h_aggregate_fwd():
     if not _TRITON_AVAILABLE:
         return None
     return _TRITON_IMPLS["h_aggregate_fwd"]
+
+
+def _get_triton_h_aggregate_bwd():
+    if not _TRITON_AVAILABLE:
+        return None
+    return _TRITON_IMPLS["h_aggregate_bwd"]
+
+
+def _get_triton_proj_rms_compute_h():
+    if not _TRITON_AVAILABLE:
+        return None
+    return _TRITON_IMPLS["proj_rms_compute_h"]
 
 
 def _get_triton_h_post_bda_fwd():
@@ -2979,6 +3346,9 @@ class FusedHAggregate(torch.autograd.Function):
         x, h_pre = ctx.saved_tensors
         if is_cutile_available():
             return _cutile_h_aggregate_bwd(grad_output, x, h_pre)
+        triton_bwd = _get_triton_h_aggregate_bwd()
+        if triton_bwd is not None:
+            return triton_bwd(grad_output, x, h_pre)
         return _torch_h_aggregate_bwd(grad_output, x, h_pre)
 
 
@@ -3016,8 +3386,11 @@ class FusedHAggregateInto(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Run h_aggregate backward; the caller-owned output needs no grad slot."""
         x, h_pre = ctx.saved_tensors
+        triton_bwd = _get_triton_h_aggregate_bwd()
         if is_cutile_available():
             grad_x, grad_h = _cutile_h_aggregate_bwd(grad_output, x, h_pre)
+        elif triton_bwd is not None:
+            grad_x, grad_h = triton_bwd(grad_output, x, h_pre)
         else:
             grad_x, grad_h = _torch_h_aggregate_bwd(grad_output, x, h_pre)
         return grad_x, grad_h, None
@@ -3107,6 +3480,41 @@ def fused_h_post_bda(
     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
 
 
+def fused_hc_pre_supported(x: Tensor, weight: Tensor, n: int) -> bool:
+    """Whether fused_hc_pre runs for this input: Triton, no cuTile, bf16 x, power-of-two n."""
+    return (
+        not is_cutile_available()
+        and _TRITON_AVAILABLE
+        and _TRITON_IMPLS["hc_pre"] is not None
+        and n & (n - 1) == 0
+        and _triton_proj_rms_supported(x.reshape(-1, x.shape[-1]), weight)
+    )
+
+
+def fused_hc_pre(
+    x: Tensor,
+    weight: Tensor,
+    alpha_pre: Tensor,
+    alpha_post: Tensor,
+    alpha_res: Tensor,
+    bias: Tensor,
+    n: int,
+    eps: float,
+    compute_h_eps: float,
+    sinkhorn_iterations: int,
+    sinkhorn_eps: float,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """mHC mappings + aggregate for x [M, n*C]: (aggregated, h_res, h_post, residual view of x).
+
+    The caller checks fused_hc_pre_supported first.
+    """
+    _raise_mhc_backend_validation_error()
+    return _TRITON_IMPLS["hc_pre"](
+        x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps,
+        sinkhorn_iterations, sinkhorn_eps,
+    )  # fmt: skip
+
+
 def fused_proj_rms_compute_h(
     x: Tensor,
     weight: Tensor,
@@ -3118,12 +3526,15 @@ def fused_proj_rms_compute_h(
     eps: float = 1e-6,
     compute_h_eps: float = 1e-6,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Projection + RMS norm + compute_h split outputs using cuTile, then torch."""
+    """Projection + RMS norm + compute_h split outputs using cuTile, Triton, then torch."""
     _raise_mhc_backend_validation_error()
     if is_cutile_available():
         return CutileProjRmsComputeH.apply(
             x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
         )
+    triton_impl = _get_triton_proj_rms_compute_h()
+    if triton_impl is not None and _triton_proj_rms_supported(x, weight):
+        return triton_impl(x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps)
     return _torch_proj_rms_compute_h(
         x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
     )
